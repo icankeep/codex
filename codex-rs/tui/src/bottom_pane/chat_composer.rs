@@ -58,6 +58,9 @@
 //! and attachment pruning, and clears pending paste state on success.
 //! Slash commands with arguments (like `/plan` and `/review`) reuse the same preparation path so
 //! pasted content and text elements are preserved when extracting args.
+//! A bare `exit` or `quit` draft is also dispatched as `/exit` in the full TUI composer. Leading
+//! whitespace opts out so users can submit the literal text, and paste-burst guards run first so a
+//! paste that starts with `exit` is captured as text instead of closing the session.
 //!
 //! # Large Paste Placeholders
 //!
@@ -313,6 +316,8 @@ pub(crate) struct ChatComposerConfig {
     pub(crate) popups_enabled: bool,
     /// Whether `/...` input is parsed and dispatched as slash commands.
     pub(crate) slash_commands_enabled: bool,
+    /// Whether bare `exit`/`quit` input is treated as `/exit`.
+    pub(crate) bare_exit_commands_enabled: bool,
     /// Whether pasting a file path can attach local images.
     pub(crate) image_paste_enabled: bool,
 }
@@ -322,6 +327,7 @@ impl Default for ChatComposerConfig {
         Self {
             popups_enabled: true,
             slash_commands_enabled: true,
+            bare_exit_commands_enabled: true,
             image_paste_enabled: true,
         }
     }
@@ -336,6 +342,7 @@ impl ChatComposerConfig {
         Self {
             popups_enabled: false,
             slash_commands_enabled: false,
+            bare_exit_commands_enabled: false,
             image_paste_enabled: false,
         }
     }
@@ -715,6 +722,10 @@ impl ChatComposer {
 
     fn slash_commands_enabled(&self) -> bool {
         self.config.slash_commands_enabled
+    }
+
+    fn bare_exit_commands_enabled(&self) -> bool {
+        self.config.bare_exit_commands_enabled
     }
 
     fn image_paste_enabled(&self) -> bool {
@@ -2763,6 +2774,11 @@ impl ChatComposer {
             if let Some(pasted) = self.draft.paste_burst.flush_before_modified_input() {
                 self.handle_paste(pasted);
             }
+            // Keep this after the paste flush so a completed burst is submitted
+            // or queued as pasted text instead of dispatching a leading `exit`.
+            if let Some(result) = self.try_dispatch_bare_exit_command() {
+                return (result, true);
+            }
             let raw_text = self.draft.textarea.text();
             let defer_slash_validation = self.slash_input().should_parse_on_dequeue(raw_text);
             if let Some((text, text_elements)) = self.prepare_submission_text_with_options(
@@ -2832,6 +2848,12 @@ impl ChatComposer {
             return (InputResult::None, true);
         }
 
+        // Keep this after the paste-burst guards so a terminal paste whose first
+        // line is `exit` is captured as text instead of exiting the session.
+        if let Some(result) = self.try_dispatch_bare_exit_command() {
+            return (result, true);
+        }
+
         let original_input = self.current_text();
         let original_text_elements = self.current_text_elements();
         let original_mention_bindings = self.snapshot_mention_bindings();
@@ -2875,6 +2897,29 @@ impl ChatComposer {
             self.draft.pending_pastes = original_pending_pastes;
             (InputResult::None, true)
         }
+    }
+
+    /// Treat a bare `exit`/`quit` message as `/exit` so the composer quits like
+    /// a shell prompt. Leading whitespace opts out and submits the literal
+    /// text, matching slash-command parsing.
+    fn try_dispatch_bare_exit_command(&mut self) -> Option<InputResult> {
+        if !self.bare_exit_commands_enabled()
+            || !self.slash_commands_enabled()
+            || self.draft.is_bash_mode
+            || !self.attachments.is_empty()
+        {
+            return None;
+        }
+        let text = self.draft.textarea.text();
+        if text.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let is_bare_exit = matches!(text.trim_end(), "exit" | "quit");
+        if !is_bare_exit {
+            return None;
+        }
+        self.draft.textarea.set_text_clearing_elements("");
+        Some(InputResult::Command(SlashCommand::Exit))
     }
 
     /// Check if the first line is a bare slash command (no args) and dispatch it.
@@ -7040,6 +7085,92 @@ mod tests {
             InputResult::Submitted { text, .. } => assert_eq!(text, input),
             _ => panic!("expected Submitted"),
         }
+    }
+
+    #[test]
+    fn bare_exit_dispatches_exit_command() {
+        let (tx, _rx) = unbounded_channel::<AppEvent>();
+        let sender = AppEventSender::new(tx);
+        let mut composer = ChatComposer::new(
+            /*has_input_focus*/ true,
+            sender,
+            /*enhanced_keys_supported*/ false,
+            "Ask Codex to do anything".to_string(),
+            /*disable_paste_burst*/ false,
+        );
+
+        for input in ["exit", "quit"] {
+            composer.draft.textarea.set_text_clearing_elements(input);
+            let (result, _) = composer.handle_submission(/*should_queue*/ false);
+            assert!(
+                matches!(result, InputResult::Command(SlashCommand::Exit)),
+                "expected bare {input:?} to dispatch /exit, got {result:?}"
+            );
+            assert!(composer.draft.textarea.text().is_empty());
+        }
+    }
+
+    #[test]
+    fn bare_exit_with_leading_space_submits_literal_text() {
+        let (tx, _rx) = unbounded_channel::<AppEvent>();
+        let sender = AppEventSender::new(tx);
+        let mut composer = ChatComposer::new(
+            /*has_input_focus*/ true,
+            sender,
+            /*enhanced_keys_supported*/ false,
+            "Ask Codex to do anything".to_string(),
+            /*disable_paste_burst*/ false,
+        );
+
+        composer.draft.textarea.set_text_clearing_elements(" exit");
+        let (result, _) = composer.handle_submission(/*should_queue*/ false);
+        assert!(
+            matches!(result, InputResult::Submitted { .. }),
+            "expected leading-space exit to submit literal text, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn bare_exit_with_leading_whitespace_submits_literal_text() {
+        let (tx, _rx) = unbounded_channel::<AppEvent>();
+        let sender = AppEventSender::new(tx);
+        let mut composer = ChatComposer::new(
+            /*has_input_focus*/ true,
+            sender,
+            /*enhanced_keys_supported*/ false,
+            "Ask Codex to do anything".to_string(),
+            /*disable_paste_burst*/ false,
+        );
+
+        for input in ["\nexit", "\texit"] {
+            composer.draft.textarea.set_text_clearing_elements(input);
+            assert_eq!(composer.try_dispatch_bare_exit_command(), None);
+            let (result, _) = composer.handle_submission(/*should_queue*/ false);
+            assert!(
+                matches!(result, InputResult::Submitted { .. }),
+                "expected leading-whitespace exit to submit literal text, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_exit_dispatches_exit_command_when_queueing() {
+        let (tx, _rx) = unbounded_channel::<AppEvent>();
+        let sender = AppEventSender::new(tx);
+        let mut composer = ChatComposer::new(
+            /*has_input_focus*/ true,
+            sender,
+            /*enhanced_keys_supported*/ false,
+            "Ask Codex to do anything".to_string(),
+            /*disable_paste_burst*/ false,
+        );
+
+        composer.draft.textarea.set_text_clearing_elements("exit");
+        let (result, _) = composer.handle_submission(/*should_queue*/ true);
+        assert!(
+            matches!(result, InputResult::Command(SlashCommand::Exit)),
+            "expected bare exit to dispatch /exit while queueing, got {result:?}"
+        );
     }
 
     #[test]
